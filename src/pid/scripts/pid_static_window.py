@@ -9,8 +9,8 @@ import math
 
 STATIC_WATCH_M = 5.0
 STATIC_WINDOW_S = 2.0
-STATIC_MIN_SAMPLES = 8
-STATIC_FRACTION = 0.50
+STATIC_MIN_SAMPLES = 5
+STATIC_FRACTION = 0.60
 STATIC_MAX_LAST_SEEN_S = 0.45
 
 
@@ -43,18 +43,27 @@ class StaticVoteWindow:
         if self.last_stamp is not None and stamp <= self.last_stamp:
             return False
         self.last_stamp = stamp
-        visible_ids = set()
+        visible_motions = {}
         for object_id, motion, gap in observations:
             if gap is None or not math.isfinite(float(gap)) or not 0 <= gap <= STATIC_WATCH_M:
                 continue
             key = int(object_id)
-            visible_ids.add(key)
+            motion_str = str(motion)
+            visible_motions[key] = motion_str
             if key not in self.history:
                 self.history[key] = deque()
-            self.history[key].append((stamp, str(motion)))
+            self.history[key].append((stamp, motion_str))
         if self.latched_id is not None:
-            if self.latched_id in visible_ids:
-                self.latch_last_seen = stamp
+            if self.latched_id in visible_motions:
+                if visible_motions[self.latched_id] == "moving":
+                    # Pedestrian/obstacle resumed motion: unlatch immediately
+                    # and clear prior static votes so re-confirmation requires
+                    # a fresh static window.
+                    self.history[self.latched_id] = deque([(stamp, "moving")])
+                    self.latched_id = None
+                    self.latch_last_seen = None
+                else:
+                    self.latch_last_seen = stamp
             elif self.latch_last_seen is None or stamp - self.latch_last_seen > 0.6:
                 self.latched_id = None
                 self.latch_last_seen = None
@@ -74,6 +83,8 @@ class StaticVoteWindow:
         for object_id, samples in self.history.items():
             if (len(samples) < self.min_samples or
                     self.last_stamp - samples[-1][0] > STATIC_MAX_LAST_SEEN_S):
+                continue
+            if samples[-1][1] == "moving":
                 continue
             static_count = sum(1 for _, motion in samples if motion == "static")
             fraction = static_count / len(samples)

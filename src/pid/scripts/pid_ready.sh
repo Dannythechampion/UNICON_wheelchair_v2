@@ -30,10 +30,11 @@ VN_IMU="${VN_IMU:-0}"
 REGISTRATION_BACKEND="${REGISTRATION_BACKEND:-fast_vgicp_cuda}"
 RVIZ="${RVIZ:-false}"
 AUTO_INIT_TIMEOUT_S="${AUTO_INIT_TIMEOUT_S:-60}"
-# Snapshot the user-selected READY timeout before route2_intern_env.sh
-# resets this variable to its historical 240-second default.
+# Snapshot user-selected READY tuning before route2_intern_env.sh resets them.
 READY_INIT_TIMEOUT_S="$AUTO_INIT_TIMEOUT_S"
-FASTLIO_HEALTH_S="${FASTLIO_HEALTH_S:-8.0}"
+READY_MIN_REFINED_SCORE="${MIN_REFINED_SCORE:-0.50}"
+FASTLIO_HEALTH_S="${FASTLIO_HEALTH_S:-5.5}"
+STABILITY_WINDOW_S="${STABILITY_WINDOW_S:-2.5}"
 PERCEPTION_PROFILE="legacy_geometric"
 
 LOG_BASE="${PID_READY_LOG_DIR:-$HOME/pid_ready_logs}"
@@ -293,27 +294,15 @@ start_detached localization roslaunch static_livox_localization moving_localizat
   auto_init_map:="$MAP" auto_init_traj:="$TRAJ" \
   auto_init_route:="$INIT_ROUTE" \
   auto_init_body_frame_profile:=builtin \
-  auto_init_min_refined_score:="${MIN_REFINED_SCORE:-0.65}" \
+  auto_init_min_refined_score:="$READY_MIN_REFINED_SCORE" \
+  auto_init_stability_window_s:="$STABILITY_WINDOW_S" \
   auto_init_require_gpu:="${AUTO_INIT_REQUIRE_GPU:-true}" \
   auto_init_gpu_lateral_radius_m:="${AUTO_INIT_GPU_LATERAL_RADIUS_M:-10.0}" \
   auto_init_gpu_lateral_step_m:="${AUTO_INIT_GPU_LATERAL_STEP_M:-1.0}" \
   registration_backend:="$REGISTRATION_BACKEND"
-msg '[WAIT] GICP three-site initialization and stationary verification...'
-localized=false
-start_ts=$SECONDS
-while (( SECONDS - start_ts < AUTO_INIT_TIMEOUT_S )); do
-  state="$(timeout 3 rostopic echo -n1 /fast_lio_icp/localization_diagnostics/status[0]/message 2>/dev/null | tr -d '"' | head -1 || true)"
-  verified="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_verified 2>/dev/null || echo false)"
-  stable="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_stable 2>/dev/null || echo false)"
-  source_kind="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_source 2>/dev/null || echo none)"
-  if [ "$state" = TRACKING ] && [ "$verified" = true ] && [ "$stable" = true ]; then
-    case "$source_kind" in known_start_route|global_search|known_site:A|known_site:D4|known_site:D5) localized=true; break;; esac
-  fi
-  sleep 1
-done
-[ "$localized" = true ] || fail "GICP did not reach verified TRACKING; see localization.log"
-ok "GICP TRACKING (initialization: $source_kind)"
 
+# Boot perception, base, and stop_watchdog in parallel while localization loads
+# the map and verifies GICP, eliminating sequential startup delay at the end.
 source_ws "$LOCALIZATION_WS"
 start_detached geometry rosrun static_livox_localization hybrid_geometric_objects.py \
   __name:=hybrid_geometric_objects \
@@ -333,15 +322,36 @@ start_detached fusion rosrun static_livox_localization hybrid_object_fusion.py \
 # Use the existing GICP exclusion policy unchanged.
 start_detached exclusion rosrun static_livox_localization localization_exclusion_boxes.py \
   __name:=localization_exclusion_boxes
-wait_topic '/perception/objects_summary' 30 || fail 'fusion object summary silent'
-wait_topic '/perception/dynamic_boxes' 20 || fail 'GICP exclusion stream silent'
-ok 'Geometric perception + object tracking'
-ok 'GICP dynamic-object exclusions'
 
 # Base launch is NUC-only, validated above; does not start the old follower.
 source_ws "$BASE_WS"
 start_detached base roslaunch base_model wheel.launch \
   wheel_separation_m:=0.46 turn_boost:=false cmd_callers:=/ff_pid stop_ramp_mode:=fast
+
+source_ws "$LOCALIZATION_WS"
+start_detached stop_watchdog rosrun static_livox_localization stop_watchdog.py
+
+msg '[WAIT] GICP three-site initialization and stationary verification...'
+localized=false
+start_ts=$SECONDS
+while (( SECONDS - start_ts < AUTO_INIT_TIMEOUT_S )); do
+  state="$(timeout 3 rostopic echo -n1 /fast_lio_icp/localization_diagnostics/status[0]/message 2>/dev/null | tr -d '"' | head -1 || true)"
+  verified="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_verified 2>/dev/null || echo false)"
+  stable="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_stable 2>/dev/null || echo false)"
+  source_kind="$(timeout 2 rosparam get /fast_lio_icp/auto_initialization_source 2>/dev/null || echo none)"
+  if [ "$state" = TRACKING ] && [ "$verified" = true ] && [ "$stable" = true ]; then
+    case "$source_kind" in known_start_route|global_search|known_site:A|known_site:D4|known_site:D5) localized=true; break;; esac
+  fi
+  sleep 1
+done
+[ "$localized" = true ] || fail "GICP did not reach verified TRACKING; see localization.log"
+ok "GICP TRACKING (initialization: $source_kind)"
+
+wait_topic '/perception/objects_summary' 30 || fail 'fusion object summary silent'
+wait_topic '/perception/dynamic_boxes' 20 || fail 'GICP exclusion stream silent'
+ok 'Geometric perception + object tracking'
+ok 'GICP dynamic-object exclusions'
+
 wait_topic '/wheel_status' 25 || fail 'wheel_status silent; check serial port/base controller'
 check_node /uart || fail 'UART node missing'
 check_node /wheel_cmd || fail 'wheel_cmd node missing'
@@ -357,8 +367,6 @@ done
 [ "$manual" = true ] || fail "base did not acknowledge MANUAL mode"
 ok 'UART + wheel base (MANUAL)'
 
-source_ws "$LOCALIZATION_WS"
-start_detached stop_watchdog rosrun static_livox_localization stop_watchdog.py
 check_node /stop_watchdog || fail 'stop_watchdog node missing'
 ok 'Stop watchdog'
 

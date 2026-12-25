@@ -250,3 +250,124 @@ def test_known_start_accepts_a_heading_that_merely_lags_the_first_turn(tmp_path)
     module = load_module()
     candidate = module.load_known_start(route, "map", "builtin")
     assert abs(math.degrees(candidate.yaw_rad) - 3.7) < 1e-6
+
+
+def _load_auto_initial_pose_with_fake_clock(monkeypatch):
+    import types
+
+    clock = {"t": 100.0}
+    on_sleep = {"cb": None}
+
+    rospy_mod = types.ModuleType("rospy")
+    rospy_mod.Time = types.SimpleNamespace(now=lambda: clock["t"])
+    rospy_mod.Duration = lambda s: float(s)
+    rospy_mod.is_shutdown = lambda: False
+
+    def _sleep(dt):
+        clock["t"] += float(dt)
+        if on_sleep["cb"] is not None:
+            on_sleep["cb"](clock["t"])
+
+    rospy_mod.sleep = _sleep
+    rospy_mod.logerr = lambda *a, **k: None
+    rospy_mod.logwarn = lambda *a, **k: None
+    rospy_mod.loginfo = lambda *a, **k: None
+
+    stub_modules = {
+        "rospy": rospy_mod,
+        "geometry_msgs": types.ModuleType("geometry_msgs"),
+        "geometry_msgs.msg": types.ModuleType("geometry_msgs.msg"),
+        "diagnostic_msgs": types.ModuleType("diagnostic_msgs"),
+        "diagnostic_msgs.msg": types.ModuleType("diagnostic_msgs.msg"),
+        "nav_msgs": types.ModuleType("nav_msgs"),
+        "nav_msgs.msg": types.ModuleType("nav_msgs.msg"),
+        "sensor_msgs": types.ModuleType("sensor_msgs"),
+        "sensor_msgs.msg": types.ModuleType("sensor_msgs.msg"),
+        "sensor_msgs.point_cloud2": types.ModuleType("sensor_msgs.point_cloud2"),
+        "std_srvs": types.ModuleType("std_srvs"),
+        "std_srvs.srv": types.ModuleType("std_srvs.srv"),
+        "tf": types.ModuleType("tf"),
+        "tf.transformations": types.ModuleType("tf.transformations"),
+    }
+    stub_modules["geometry_msgs.msg"].PoseWithCovarianceStamped = object
+    stub_modules["diagnostic_msgs.msg"].DiagnosticArray = object
+    stub_modules["nav_msgs.msg"].Odometry = object
+    stub_modules["sensor_msgs.msg"].PointCloud2 = object
+    stub_modules["std_srvs.srv"].SetBool = object
+    stub_modules["tf"].transformations = stub_modules["tf.transformations"]
+    stub_modules["sensor_msgs"].point_cloud2 = stub_modules["sensor_msgs.point_cloud2"]
+
+    for name, mod in stub_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    script_path = ROOT / "scripts" / "auto_initial_pose.py"
+    spec = importlib.util.spec_from_file_location(
+        "auto_initial_pose_under_test", script_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module, on_sleep
+
+
+def test_wait_for_stationary_stability_ignores_stale_prereset_pose(monkeypatch):
+    """Regression test for the 0.101 s false reject: a stale pre-reset pose
+    sitting in state['localization_pose'] when TRACKING arrives must NOT become
+    the StationaryStabilityMonitor baseline."""
+    module, on_sleep = _load_auto_initial_pose_with_fake_clock(monkeypatch)
+
+    state = {
+        "message": "TRACKING",
+        "reset_count": 4,
+        # Stale pose far from the true converged pose (e.g., from an earlier candidate)
+        "localization_pose": (10.0, 20.0, 1.5),
+        "odometry_pose": (0.0, 0.0, 0.0),
+        "pose_sequence": 50,
+        "odom_sequence": 100,
+    }
+
+    def feed_converged_pose(_t):
+        # 0.1 s after TRACKING, the newly converged pose arrives and stays steady
+        state["pose_sequence"] += 1
+        state["odom_sequence"] += 1
+        state["localization_pose"] = (87.5, -15.2, -0.05)
+        state["odometry_pose"] = (0.001, 0.0, 0.0)
+
+    on_sleep["cb"] = feed_converged_pose
+
+    assert module.wait_for_stationary_stability(state, 4, 2.0) is True
+
+
+def test_wait_for_stationary_stability_still_rejects_post_tracking_drift(monkeypatch):
+    """After fresh post-TRACKING poses arrive, genuine drift must still fail."""
+    module, on_sleep = _load_auto_initial_pose_with_fake_clock(monkeypatch)
+
+    state = {
+        "message": "TRACKING",
+        "reset_count": 4,
+        "localization_pose": (10.0, 20.0, 1.5),
+        "odometry_pose": (0.0, 0.0, 0.0),
+        "pose_sequence": 50,
+        "odom_sequence": 100,
+    }
+    ticks = {"n": 0}
+
+    def feed_drifting_pose(_t):
+        ticks["n"] += 1
+        state["pose_sequence"] += 1
+        state["odom_sequence"] += 1
+        # Fresh baseline on tick 1, then 0.30 m jump on tick 3 with fixed odom
+        x = 87.5 if ticks["n"] < 3 else 87.85
+        state["localization_pose"] = (x, -15.2, -0.05)
+        state["odometry_pose"] = (0.0, 0.0, 0.0)
+
+    on_sleep["cb"] = feed_drifting_pose
+
+    assert module.wait_for_stationary_stability(state, 4, 2.0) is False
+
+
+def test_known_site_min_score_thresholds(monkeypatch):
+    module, _ = _load_auto_initial_pose_with_fake_clock(monkeypatch)
+    assert module.known_site_min_score("known_site:A") == pytest.approx(0.55)
+    assert module.known_site_min_score("known_site:D4") == pytest.approx(0.48)
+    assert module.known_site_min_score("known_site:D5") == pytest.approx(0.45)

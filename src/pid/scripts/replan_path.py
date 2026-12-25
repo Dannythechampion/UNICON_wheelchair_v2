@@ -14,7 +14,7 @@ from pid_occupancy_geometry import OccupiedCells
 
 # Initial conservative planning values, NOT validated wheelchair dimensions.
 MASK_RESERVE_M = 0.30
-OBSTACLE_RADIUS_M = (0.50, 0.60, 0.70)
+OBSTACLE_RADIUS_M = (0.90, 0.75, 0.60)
 GRID_MARGIN_M = 8.0
 MAX_SEARCH_CELLS = 250000
 MAX_EXPANSIONS = 120000
@@ -227,7 +227,8 @@ def replan(original_route, mask, pose, station, objects, occupancy=None,
     else:
         boxes = static_boxes(objects)  # legacy offline compatibility only
     start = np.asarray(pose[:2], dtype=float)
-    # Try tighter paths first; increased obstacle inflation changes the search.
+    # Try wider clearance first (chair half-width 0.30 m + safety margin),
+    # falling back to narrower clearances only when tight corridors require it.
     for radius in OBSTACLE_RADIUS_M:
         for offset in JOIN_OFFSETS_M:
             join_s = station + offset

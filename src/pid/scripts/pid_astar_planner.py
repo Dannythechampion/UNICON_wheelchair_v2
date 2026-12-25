@@ -5,6 +5,7 @@ This node NEVER sends /cmd_vel or modifies files. Safety is responsible for
 request validity, obstacle persistence, collision checking and path commit.
 """
 import json
+import math
 import os
 import sys
 import threading
@@ -23,6 +24,20 @@ sys.path.insert(0, localization_scripts)
 from replan_path import replan
 
 ROUTES = ("A_to_D4", "A_to_D5", "D4_to_A", "D4_to_D5", "D5_to_A", "D5_to_D4")
+
+
+def resolve_original_station(original_route, pose, hint_station=None, window=15.0):
+    """Project current pose onto the immutable original route for multi-detour joins."""
+    x, y = float(pose[0]), float(pose[1])
+    if hint_station is not None and math.isfinite(float(hint_station)):
+        try:
+            station, _, _, _ = original_route.project(
+                x, y, hint=float(hint_station), window=window)
+            return station
+        except ValueError:
+            pass
+    station, _, _, _ = original_route.project(x, y, hint=None)
+    return station
 
 
 class ReplanWorker:
@@ -78,8 +93,13 @@ class ReplanWorker:
             if source_age < -0.2 or source_age > 0.8:
                 raise ValueError("occupancy source stale")
             blocking_id = int(request["blocker_id"])
+            hint_station = request.get("original_station")
+            if hint_station is None and request.get("route_version", "original") == "original":
+                hint_station = request.get("station")
+            original_station = resolve_original_station(
+                original, request["pose"], hint_station=hint_station)
             metadata = replan(original, self.mask, request["pose"],
-                              float(request["station"]), request["objects"],
+                              original_station, request["objects"],
                               occupancy=occupancy, blocking_id=blocking_id)
             result.update(status="OK", error=None, metadata=metadata,
                           occupancy=occupancy)

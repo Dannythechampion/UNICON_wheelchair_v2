@@ -247,6 +247,15 @@ def planar_pose(pose):
     return (pose.position.x, pose.position.y, yaw)
 
 
+def known_site_min_score(source):
+    """Per-site refined inlier floor before invoking GICP verification."""
+    if source == "known_site:D5":
+        return 0.45
+    if source == "known_site:D4":
+        return 0.48
+    return 0.55
+
+
 def wait_for_stationary_stability(
     state,
     expected_reset_count,
@@ -272,6 +281,8 @@ def wait_for_stationary_stability(
         if (
             state["localization_pose"] is not None
             and state["odometry_pose"] is not None
+            and sequences[0] > initial_pose_sequence
+            and sequences[1] > initial_odom_sequence
             and sequences != observed_sequences
         ):
             refusal = monitor.observe(
@@ -535,11 +546,11 @@ def main():
             if winner is not None:
                 coarse_sites.append(winner._replace(source=prior.source))
         # Full yaw plus local position refinement compensates for a chair
-        # parked slightly away from the recorded route start.  Each site
-        # remains a distinct hypothesis for the ambiguity check.
+        # parked slightly away from the recorded route start (+/-3 m). Each
+        # site remains a distinct hypothesis for the ambiguity check.
         refined_sites = refine_candidates(
             sample, map_points, coarse_sites, args.inlier_radius,
-            position_radius_m=0.75, max_rounds=2,
+            position_radius_m=1.0, max_rounds=3,
         )
         for candidate in refined_sites:
             rospy.loginfo(
@@ -551,20 +562,19 @@ def main():
         # Refuse an ambiguous multi-site scan before seeding any candidate.
         site_decision = decide_fix(refined_sites, min_refined_score=0.0)
         if site_decision.reason == "accepted" and not args.dry_run:
-            verified_sites = []
-            for site_rank, candidate in enumerate(refined_sites, start=1):
+            eligible_sites = []
+            for candidate in refined_sites:
                 # Coarse/refined support keeps obviously wrong distant sites
                 # out of the expensive GICP verifier.
-                min_site_score = (
-                    0.55 if candidate.source in ("known_site:D4", "known_site:D5") else 0.65
-                )
+                min_site_score = known_site_min_score(candidate.source)
                 if candidate.score is None or candidate.score < min_site_score:
                     rospy.loginfo("skip %s: score %s below %.2f",
                                   candidate.source, candidate.score, min_site_score)
                     continue
-                # A successful attempt is still not enough to choose a site:
-                # record the actual local registration metrics, then reset
-                # before testing another distinct hypothesis.
+                eligible_sites.append(candidate)
+            verified_sites = []
+            active_winner = None
+            for site_rank, candidate in enumerate(eligible_sites, start=1):
                 if try_candidate(candidate, site_rank, state, seed_pub,
                                  enable, args.verify_timeout):
                     result = state.get("last_consensus")
@@ -575,11 +585,25 @@ def main():
                         rospy.loginfo("verified %s: fitness=%.4f inlier=%.3f",
                                       candidate.source, result[1], result[2])
                         verified_sites.append((candidate, result[1], result[2]))
+                        if len(eligible_sites) == 1:
+                            # Sole eligible site already passed GICP and is live
+                            # in TRACKING; avoid tearing down and re-verifying
+                            # the exact same pose as candidate 4.
+                            active_winner = candidate
+                            break
                     else:
                         rospy.logwarn("%s reached TRACKING without fresh GICP "
                                       "consensus metrics; not trusted",
                                       candidate.source)
                     disable_correction(enable, site_rank)
+            if active_winner is not None:
+                if wait_for_stationary_stability(
+                    state, state["reset_count"], args.stability_window_s
+                ):
+                    publish_initialization_receipt(active_winner.source)
+                    return 0
+                disable_correction(enable, 1)
+                return 8
             if len(verified_sites) == 1:
                 winner = verified_sites[0][0]
                 # A separate final seed avoids publishing a pose left behind

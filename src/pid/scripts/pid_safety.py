@@ -88,6 +88,7 @@ MAX_PROFILE_SAMPLES = 500
 REPLAN_TIMEOUT_S = 12.0
 REPLAN_HANDSHAKE_TIMEOUT_S = 8.0
 REPLAN_STAGE_RETRY_S = 1.0
+REPLAN_COOLDOWN_S = 5.0
 REPLAN_WHEEL_STOP_MPS = 0.06
 REPLAN_WHEEL_MAX_AGE_S = 0.35
 # ===============================================================
@@ -98,6 +99,21 @@ ROUTES = ("A_to_D4", "A_to_D5", "D4_to_A",
 
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
+
+
+def blocker_is_moving(objects, obstacle_id):
+    """Return True if the tracked replan blocker is currently reported as moving."""
+    if obstacle_id is None or not isinstance(objects, dict):
+        return False
+    items = objects.get("objects")
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(obj, dict)
+        and obj.get("id") == obstacle_id
+        and obj.get("motion") == "moving"
+        for obj in items
+    )
 
 
 def box_of(item):
@@ -271,6 +287,7 @@ class Safety:
             os.path.realpath(rospkg.RosPack().get_path("pid"))))
         folder = os.path.join(repo, "routes", "route2_manual_20261031")
         self.route = Route(os.path.join(folder, self.route_name + "_waypoints.json"))
+        self.original_route = self.route
         self.bump_stations = locate_route_bumps(self.route)
         mask_path = os.path.join(folder, "common_drivable_mask.yaml")
         meta = self.route.metadata
@@ -298,6 +315,7 @@ class Safety:
         self.replan_clear_since = None
         self.replan_occupancy = None
         self.station = None
+        self.original_station = None
         self.route_version = "original"
         self.controller_ever_running = False
         self.wheel_pair = None
@@ -310,6 +328,8 @@ class Safety:
         self.replan_obstacle_id = None
         self.replan_pose = None
         self.replan_error = None
+        self.replan_last_committed_at = None
+        self.replan_count = 0
         self.request_pub = rospy.Publisher("/ff_pid/replan/request", String, queue_size=1)
         self.stage_pub = rospy.Publisher("/ff_pid/replan/stage", String, queue_size=1)
         self.commit_pub = rospy.Publisher("/ff_pid/replan/commit", String, queue_size=1)
@@ -443,6 +463,10 @@ class Safety:
                 and now - self.wheel_at <= REPLAN_WHEEL_MAX_AGE_S
                 and all(abs(v) <= REPLAN_WHEEL_STOP_MPS for v in self.wheel_pair))
 
+    def replan_cooldown_active(self, now):
+        return (self.replan_last_committed_at is not None
+                and now - self.replan_last_committed_at < REPLAN_COOLDOWN_S)
+
     def cancel_replan(self):
         # A late candidate/ack from this plan_id is ignored thereafter.
         self.replan_mode = "IDLE"
@@ -451,23 +475,26 @@ class Safety:
         self.replan_obstacle_id = None
         self.replan_pose = None
         self.replan_started = None
+        self.replan_stage_sent_at = None
         self.replan_error = None
         self.replan_clear_since = None
         self.replan_occupancy = None
 
     def begin_replan(self, now, pose, info, objects):
-        if not self.controller_ever_running or not self.wheels_stopped(now):
+        if (not self.controller_ever_running or not self.wheels_stopped(now)
+                or self.replan_cooldown_active(now)):
             return False
         if not isinstance(objects, dict) or objects.get("status") != "OK":
             return False
         obstacle_id = info.get("obstacle_id")
-        # Triggered by multi-observation 5 m static vote, not the latest
-        # single-frame motion label. The occupancy worker requires this ID.
+        # Triggered by multi-observation 5 m static vote, while refusing to
+        # launch a detour if the obstacle has already resumed motion.
         confirmed_id = self.static_votes.confirmed()
         blocking = (confirmed_id is not None and obstacle_id == confirmed_id
                     and any(isinstance(obj, dict)
                             and obj.get("id") == obstacle_id
                             and obj.get("band_relation") != "outside"
+                            and obj.get("motion") != "moving"
                             for obj in objects.get("objects", [])))
         if not blocking:
             return False
@@ -478,9 +505,15 @@ class Safety:
         self.replan_pose = pose
         self.replan_obstacle_id = obstacle_id
         self.replan_candidate = None
+        orig_station = (float(self.original_station)
+                        if self.original_station is not None
+                        and math.isfinite(float(self.original_station))
+                        else float(self.station))
         self.request_pub.publish(String(data=json.dumps({
             "plan_id": self.replan_id, "route": self.route_name,
+            "route_version": self.route_version,
             "pose": list(pose), "station": float(self.station),
+            "original_station": orig_station,
             "blocker_id": obstacle_id,
             "objects": objects["objects"]}, separators=(",", ":"), allow_nan=False)))
         rospy.loginfo("Safety requested static detour for obstacle %s", obstacle_id)
@@ -524,17 +557,25 @@ class Safety:
                 if (np.linalg.norm(route.xy[0] - np.asarray(pose[:2])) > .30 or
                         np.linalg.norm(route.xy[-1] - self.route.xy[-1]) > .12):
                     raise ValueError("wrong start or final goal")
-                if not any(
-                        isinstance(obj, dict) and obj.get("id") == self.replan_obstacle_id
-                        for obj in self.objects["objects"]):
+                blocker_matches = [
+                    obj for obj in self.objects["objects"]
+                    if isinstance(obj, dict) and obj.get("id") == self.replan_obstacle_id
+                ]
+                if not blocker_matches:
                     self.replan_mode, self.replan_error = "FAILED", "BLOCKER_NOT_OBSERVED"
+                    return
+                if any(obj.get("motion") == "moving" for obj in blocker_matches):
+                    self.cancel_replan()
+                    rospy.loginfo("Cancelled replan candidate: blocker %s resumed moving",
+                                  self.replan_obstacle_id)
                     return
                 occupied = OccupiedCells(data["occupancy"])
                 if not occupied.has_id(self.replan_obstacle_id):
                     raise ValueError("planning blocker absent from occupancy")
-                # Planner and Safety validate against the EXACT SAME cells.
+                # Planner and Safety validate against the EXACT SAME cells;
+                # accept any configured fallback radius down to min(OBSTACLE_RADIUS_M).
                 if not checked_path(self.mask, route.xy, pose, occupied,
-                                    OBSTACLE_RADIUS_M[0], MASK_RESERVE_M):
+                                    min(OBSTACLE_RADIUS_M), MASK_RESERVE_M):
                     raise ValueError("candidate fails current Safety collision validation")
                 # Safety never changes active path before FF-PD acknowledges commit.
                 self.replan_candidate = route
@@ -569,8 +610,10 @@ class Safety:
                     self.bump_stations = locate_route_bumps(self.route)
                     self.station = 0.0
                     self.route_version = self.replan_id
-                    self.replan_mode = "ACTIVE"
-                    self.replan_candidate = None
+                    self.replan_count += 1
+                    self.replan_last_committed_at = rospy.Time.now().to_sec()
+                    self.cancel_replan()
+                    self.static_votes.reset()
                     self.predicted_cte, self.predicted_pose, self.predicted_at = None, None, None
                     self.applied_pub.publish(String(data=json.dumps({
                         "type": "route", "route": self.route_name,
@@ -579,23 +622,28 @@ class Safety:
                         "points": [{"x": float(p[0]), "y": float(p[1])}
                                    for p in self.route.xy[::max(1, int(math.ceil(len(self.route.xy) / 400)))]]
                     }, separators=(",", ":"))))
-                    rospy.loginfo("Safety/FF-PD switched to route %s", self.route_version)
+                    rospy.loginfo("Safety/FF-PD switched to route %s (detour #%d)",
+                                  self.route_version, self.replan_count)
         except (ValueError, TypeError, KeyError):
             return
 
     def update_replan(self, now, state, reason, pose, info, objects):
-        if not self.enable_replan or self.route_version != "original":
+        if not self.enable_replan:
             return
         if self.replan_mode in ("PLANNING", "STAGING", "FAILED"):
-            # Cancel a failed/pending detour when the ORIGINAL path has no
-            # blocking obstacle for 0.6s. Curvature/CTE/bump/goal SLOW is
-            # normal and must not strand the wheelchair in REPLAN_HOLD.
-            # STOP, stale perception, or any obstacle still in the path
-            # resets this confirmation interval (no single-frame release).
+            # Cancel a failed/pending detour when the path has no blocking
+            # obstacle for 0.6s, or immediately if the blocker resumed moving.
+            # Curvature/CTE/bump/goal SLOW is normal and must not strand the
+            # wheelchair in REPLAN_HOLD.
             fresh = (isinstance(objects, dict) and objects.get("status") == "OK"
                      and objects.get("frame") == "chair_centre"
                      and objects.get("stamp") is not None
                      and now - float(objects["stamp"]) <= OBSTACLE_TIMEOUT_S)
+            if fresh and blocker_is_moving(objects, self.replan_obstacle_id):
+                rospy.loginfo("Cancelling replan: blocker %s resumed moving",
+                              self.replan_obstacle_id)
+                self.cancel_replan()
+                return
             if (state in ("CLEAR", "SLOW") and fresh
                     and info.get("obstacle_distance_m") is None):
                 if self.replan_clear_since is None:
@@ -624,6 +672,7 @@ class Safety:
                 self.commit_pub.publish(String(data=json.dumps({
                     "plan_id": self.replan_id}, separators=(",", ":"))))
         if (self.replan_mode == "IDLE" and state == "STOP"
+                and not self.replan_cooldown_active(now)
                 and pose is not None and self.station is not None):
             confirmed_id = self.static_votes.confirmed()
             if confirmed_id is not None:
@@ -658,6 +707,15 @@ class Safety:
         projected = self.route.project(pose[0], pose[1], self.station)
         station, current_cte = projected[0], projected[1]
         self.station = station
+        if self.route_version == "original":
+            self.original_station = station
+        else:
+            try:
+                self.original_station = self.original_route.project(
+                    pose[0], pose[1], hint=self.original_station, window=15.0)[0]
+            except ValueError:
+                self.original_station = self.original_route.project(
+                    pose[0], pose[1], hint=None)[0]
         use_cte = predicted_cte if predicted_cte is not None else current_cte
         info["cte_used_m"] = use_cte
         corridor = CORRIDOR_HALF_WIDTH_M + max(0., abs(use_cte) - CTE_DEADZONE_M)
@@ -781,7 +839,8 @@ class Safety:
         info["receding_near_slow_ids"] = receding_near
         if stopped_distance is not None:
             return "STOP", 0., "PATH_OBSTACLE", info
-        if self.enable_replan and info["static_candidate_id"] in early_profile_gaps:
+        if (self.enable_replan and not self.replan_cooldown_active(now)
+                and info["static_candidate_id"] in early_profile_gaps):
             info["obstacle_id"] = info["static_candidate_id"]
             info["obstacle_distance_m"] = early_profile_gaps[info["static_candidate_id"]]
             return "STOP", 0., "STATIC_REPLAN_EARLY", info
@@ -848,6 +907,7 @@ class Safety:
             status = dict(policy, **info)
             status["replan_state"] = self.replan_mode
             status["replan_error"] = self.replan_error
+            status["replan_count"] = self.replan_count
             status["predicted_available"] = bool(pred_pose is not None)
             self.status_pub.publish(String(data=json.dumps(
                 status, separators=(",", ":"), allow_nan=False)))
