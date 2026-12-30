@@ -387,27 +387,27 @@ def test_safety_allows_second_detour_with_cooldown_and_original_station(monkeypa
     assert s.replan_mode == "IDLE"
 
 
-def test_ffpd_deadzones_and_yaw_clamp():
+def test_ffpd_deadzones_and_unclamped_yaw_damping():
     import ff_pid_core as core
 
     assert core.CTE_DEADZONE_M == pytest.approx(0.01)
     assert core.YAW_DEADZONE_DEG == pytest.approx(1.0)
-    assert core.YAW_CLAMP_RAD_S == pytest.approx(0.12)
 
     route = _make_straight_route(length=30.0, step=0.5)
     ctrl = core.FFPD(route)
 
-    # Small heading error (5 deg -> 4 deg after 1 deg deadzone = 0.0698 rad < 0.12): unclamped
+    # Small heading error (5 deg -> 4 deg after 1 deg deadzone)
     res_small = ctrl.step(
         pose=(5.0, 0.0, math.radians(5.0)), measured=(0.80, 0.0),
         now=10.0, dt=0.02, motion_policy="CLEAR", speed_limit_mps=0.80,
     )
     assert res_small["yaw"] == pytest.approx(-math.radians(4.0), abs=1e-4)
 
-    # Large surface-shock heading error (-20 deg): clamped to +0.12 rad/s
+    # Large heading error (-20 deg -> +19 deg braking): must NOT be clamped at 0.12
+    # so yaw damping can still overpower P-term and prevent centerline overshoot.
     ctrl.reset()
     res_shock = ctrl.step(
         pose=(5.0, 0.0, math.radians(-20.0)), measured=(0.80, 0.0),
         now=10.0, dt=0.02, motion_policy="CLEAR", speed_limit_mps=0.80,
     )
-    assert res_shock["yaw"] == pytest.approx(0.12, abs=1e-9)
+    assert res_shock["yaw"] == pytest.approx(math.radians(19.0), abs=1e-4)

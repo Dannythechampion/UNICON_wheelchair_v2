@@ -26,7 +26,6 @@ FF_GAIN = 1.00                   # 경로 곡률 FF 보정 배율
 FF_PREVIEW_WAYPOINTS = 5         # 예측 위치의 최근접 Waypoint에서 앞쪽으로 볼 칸 수
 YAW_GAIN = 1.00                  # 예측 Heading Error 보정 게인 [1/s]
 YAW_DEADZONE_DEG = 1.0           # 예측 Heading Error 연속형 데드존 [deg]
-YAW_CLAMP_RAD_S = 0.12           # Yaw 보정 출력 상한 [rad/s] (D항 최대치 0.12와 동일)
 YAW_CURVATURE_SCALE_M = 10.0     # 1/(1+scale*abs(kappa)) 커브별 Yaw 보정 약화 [m]
 MAX_V_MPS = 0.80                 # 휠체어 최대 전진 속도 [m/s]
 MAX_W_RAD_S = 0.60               # 휠체어 최대 각속도 [rad/s]
@@ -255,7 +254,6 @@ class FFPD:
     def __init__(self, route, kp=KP, kd=KD, ki=KI,
                  ff_gain=FF_GAIN, ff_preview_waypoints=FF_PREVIEW_WAYPOINTS,
                  yaw_gain=YAW_GAIN, yaw_deadzone_deg=YAW_DEADZONE_DEG,
-                 yaw_limit=YAW_CLAMP_RAD_S,
                  yaw_curvature_scale_m=YAW_CURVATURE_SCALE_M,
                  max_v=MAX_V_MPS, max_w=MAX_W_RAD_S, wheel_track=WHEEL_TRACK_M,
                  min_wheel=MIN_WHEEL_MPS, max_wheel=MAX_WHEEL_MPS,
@@ -270,7 +268,6 @@ class FFPD:
         self.ff_gain = ff_gain
         self.ff_preview_waypoints = ff_preview_waypoints
         self.yaw_gain, self.yaw_deadzone_deg = yaw_gain, yaw_deadzone_deg
-        self.yaw_limit = yaw_limit
         self.yaw_curvature_scale_m = yaw_curvature_scale_m
         self.max_v, self.max_w = max_v, max_w
         self.wheel_track, self.min_wheel, self.max_wheel = wheel_track, min_wheel, max_wheel
@@ -278,14 +275,14 @@ class FFPD:
         params = (kp, kd, ki, max_v, max_w, wheel_track, min_wheel,
                   max_wheel, cte_deadzone,
                   d_deadzone, d_limit, ff_gain, yaw_gain,
-                  yaw_deadzone_deg, yaw_limit, yaw_curvature_scale_m)
+                  yaw_deadzone_deg, yaw_curvature_scale_m)
         if not all(math.isfinite(float(p)) for p in params):
             raise ValueError("controller parameters must be finite")
         if not (0 <= min_wheel < max_wheel and 0 < max_v <= max_wheel
                 and 0 < max_w and wheel_track > 0
                 and cte_deadzone >= 0 and d_deadzone >= 0
                 and d_limit >= 0 and kp >= 0 and kd >= 0 and ki >= 0
-                and ff_gain >= 0 and yaw_gain >= 0 and yaw_limit >= 0
+                and ff_gain >= 0 and yaw_gain >= 0
                 and 0 <= yaw_deadzone_deg <= 180 and yaw_curvature_scale_m >= 0
                 and isinstance(ff_preview_waypoints, int)
                 and not isinstance(ff_preview_waypoints, bool)
@@ -387,9 +384,7 @@ class FFPD:
                             abs(self.route.kappa(predicted_station)))
         yaw_error_after_deadzone = deadzone(
             predicted_yaw_error, math.radians(self.yaw_deadzone_deg))
-        yaw_rate = float(np.clip(
-            -self.yaw_gain * yaw_weight * yaw_error_after_deadzone,
-            -self.yaw_limit, self.yaw_limit))
+        yaw_rate = -self.yaw_gain * yaw_weight * yaw_error_after_deadzone
         # Safety owns all trajectory-related speed planning.
         # Steering and wheel feasibility remain in Core.
         v = min(self.max_v, speed_limit_mps)
